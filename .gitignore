@@ -1,0 +1,7 @@
+node_modules/
+browser/
+profile/
+oracle.log
+oracle.pid
+oracle.lock
+oracle.token

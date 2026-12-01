@@ -1,0 +1,15 @@
+{
+  "name": "oracle",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "engines": {
+    "node": ">=18.17.0"
+  },
+  "scripts": {
+    "install-browser": "node install-browser.js"
+  },
+  "dependencies": {
+    "patchright": "^1.52.5"
+  }
+}
