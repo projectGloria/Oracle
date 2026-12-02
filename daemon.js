@@ -26,8 +26,8 @@ const DEFAULT_PORT = 3847;
 const DEFAULT_IDLE_MINUTES = 30;
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MB
 const QUERY_TIMEOUT_MS = 60000;
-const GOTO_CONCURRENCY = 4;
-const GOTO_TIMEOUT_MS = 3000;
+const GOTO_CONCURRENCY = 10;
+const GOTO_TIMEOUT_MS = 1500;
 const MAX_SOURCES = 20;
 
 function log(msg) {
@@ -100,7 +100,7 @@ function resolveExecutablePath(options = {}) {
 
   throw new Error(
     `Dedicated Google Chrome not found in ${browserDir}.\n` +
-      `Run "oracle setup" (or "npm run install-browser") to automatically install it into ./browser/,\n` +
+      `Run "Oracle setup" (or "npm run install-browser") to automatically install it into ./browser/,\n` +
       `or set ORACLE_CHROME_PATH to a dedicated chrome.exe binary.`
   );
 }
@@ -521,22 +521,6 @@ function extractDestinationFromHtml(html, baseUrl) {
 
 async function resolveGotoUrl(rawUrl, fetchImpl = fetch, timeoutMs = GOTO_TIMEOUT_MS) {
   const fullUrl = new URL(rawUrl, 'https://www.google.com').toString();
-  // Try HEAD first
-  try {
-    const headRes = await fetchImpl(fullUrl, {
-      method: 'HEAD',
-      redirect: 'manual',
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const loc = headRes.headers && headRes.headers.get('location');
-    if (loc) {
-      return new URL(loc, fullUrl).toString();
-    }
-  } catch {
-    // fallback to GET
-  }
-
-  // Retry once with GET
   try {
     const getRes = await fetchImpl(fullUrl, {
       method: 'GET',
@@ -545,6 +529,9 @@ async function resolveGotoUrl(rawUrl, fetchImpl = fetch, timeoutMs = GOTO_TIMEOU
     });
     const loc = getRes.headers && getRes.headers.get('location');
     if (loc) {
+      if (getRes.body && typeof getRes.body.cancel === 'function') {
+        getRes.body.cancel().catch(() => {});
+      }
       return new URL(loc, fullUrl).toString();
     }
     const html = await getRes.text();
@@ -670,39 +657,52 @@ async function detectBlock(page) {
     const host = parsed.hostname.toLowerCase();
     const pathname = parsed.pathname.toLowerCase();
     if (pathname.includes('/sorry/')) {
-      return { error: 'captcha', hint: 'Run: oracle login' };
+      return { error: 'captcha', hint: 'Run: Oracle login' };
     }
     if (host === 'consent.google.com') {
-      return { error: 'consent', hint: 'Run: oracle login' };
+      return { error: 'consent', hint: 'Run: Oracle login' };
     }
     if (host === 'accounts.google.com') {
-      return { error: 'auth_required', hint: 'Run: oracle login' };
+      return { error: 'auth_required', hint: 'Run: Oracle login' };
     }
   }
 
   try {
-    const recaptchaVisible = await page.locator('iframe[src*="recaptcha"]').first().isVisible({ timeout: 300 }).catch(() => false);
-    if (recaptchaVisible) {
-      return { error: 'captcha', hint: 'Run: oracle login' };
-    }
-    const accountsIframeVisible = await page.locator('iframe[src*="accounts.google.com"]').first().isVisible({ timeout: 300 }).catch(() => false);
-    if (accountsIframeVisible) {
-      return { error: 'auth_required', hint: 'Run: oracle login' };
-    }
-
-    // Detect when Google serves the "AI Mode is not currently available" gate (common in --headless=new)
-    if (parsed && isGoogleHost(parsed.hostname) && parsed.searchParams.get('udm') === '50') {
-      const unavailable = await page.evaluate(() => {
-        if (document.querySelector('[role="main"]')) return false;
-        const text = (document.body && document.body.innerText) || '';
-        return /AI Mode is not currently available/i.test(text);
-      }).catch(() => false);
-      if (unavailable) {
-        return {
-          error: 'ai_mode_unavailable',
-          hint: 'Google blocked AI Mode in headless mode. Run: oracle stop && oracle start --offscreen',
-        };
+    const isUdm50 = Boolean(parsed && isGoogleHost(parsed.hostname) && parsed.searchParams.get('udm') === '50');
+    const domBlock = await page.evaluate((checkUnavailable) => {
+      const isVisible = (el) => {
+        if (!el) return false;
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        const style = window.getComputedStyle(el);
+        return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+      };
+      if (isVisible(document.querySelector('iframe[src*="recaptcha"]'))) {
+        return 'captcha';
       }
+      if (isVisible(document.querySelector('iframe[src*="accounts.google.com"]'))) {
+        return 'auth_required';
+      }
+      if (checkUnavailable && !document.querySelector('[role="main"]')) {
+        const text = (document.body && document.body.innerText) || '';
+        if (/AI Mode is not currently available/i.test(text)) {
+          return 'ai_mode_unavailable';
+        }
+      }
+      return null;
+    }, isUdm50).catch(() => null);
+
+    if (domBlock === 'captcha') {
+      return { error: 'captcha', hint: 'Run: Oracle login' };
+    }
+    if (domBlock === 'auth_required') {
+      return { error: 'auth_required', hint: 'Run: Oracle login' };
+    }
+    if (domBlock === 'ai_mode_unavailable') {
+      return {
+        error: 'ai_mode_unavailable',
+        hint: 'Google blocked AI Mode in headless mode. Run: Oracle stop && Oracle start --offscreen',
+      };
     }
   } catch {
     // ignore evaluation errors during navigation
@@ -866,16 +866,54 @@ async function extractLatestAnswerFromPage(page) {
       const tag = node.tagName.toLowerCase();
 
       if (tag === 'br') return '\n';
+      if (tag === 'hr') return '\n\n---\n\n';
 
       if (tag === 'pre') {
         const codeEl = node.querySelector('code');
         const codeText = (codeEl ? codeEl.textContent : node.textContent) || '';
-        return `\n\`\`\`\n${codeText.replace(/\r\n/g, '\n').trimEnd()}\n\`\`\`\n`;
+        return `\n\n\`\`\`\n${codeText.replace(/\r\n/g, '\n').trimEnd()}\n\`\`\`\n\n`;
       }
 
       if (tag === 'code') {
         const inlineText = (node.textContent || '').trim();
         return inlineText ? `\`${inlineText}\`` : '';
+      }
+
+      if (tag === 'strong' || tag === 'b') {
+        const raw = Array.from(node.childNodes).map(renderNode).join('');
+        const trimmed = raw.trim();
+        if (!trimmed) return raw;
+        const lead = /^\s/.test(raw) ? ' ' : '';
+        const trail = /\s$/.test(raw) ? ' ' : '';
+        const wrapped = trimmed.startsWith('**') && trimmed.endsWith('**') ? trimmed : `**${trimmed}**`;
+        return `${lead}${wrapped}${trail}`;
+      }
+
+      if (tag === 'blockquote') {
+        const body = Array.from(node.childNodes).map(renderNode).join('').trim();
+        if (!body) return '';
+        const quoted = body
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .map((l) => `> ${l}`)
+          .join('\n');
+        return quoted ? `\n\n${quoted}\n\n` : '';
+      }
+
+      if (tag === 'table') {
+        const rows = Array.from(node.querySelectorAll('tr'))
+          .map((tr) =>
+            Array.from(tr.children)
+              .filter((c) => c.tagName && (c.tagName.toLowerCase() === 'td' || c.tagName.toLowerCase() === 'th'))
+              .map((c) => Array.from(c.childNodes).map(renderNode).join('').replace(/\s+/g, ' ').trim())
+          )
+          .filter((r) => r.length > 0 && r.some(Boolean));
+        if (rows.length > 0) {
+          const lines = rows.map((cells) => `| ${cells.join(' | ')} |`);
+          return `\n\n${lines.join('\n')}\n\n`;
+        }
+        return '';
       }
 
       if (tag === 'ul' || tag === 'ol') {
@@ -892,28 +930,31 @@ async function extractLatestAnswerFromPage(page) {
             .trim();
           return body ? `${prefix}${body}` : '';
         }).filter(Boolean);
-        return lines.length > 0 ? `\n${lines.join('\n')}\n` : '';
+        return lines.length > 0 ? `\n\n${lines.join('\n')}\n\n` : '';
       }
 
       if (/^h[1-6]$/.test(tag)) {
+        const level = Math.min(3, Math.max(1, parseInt(tag[1], 10) || 2));
         const heading = Array.from(node.childNodes)
           .map(renderNode)
           .join('')
+          .replace(/\*\*/g, '')
           .replace(/\s+/g, ' ')
           .trim();
-        return heading ? `\n${heading}\n` : '';
+        return heading ? `\n\n${'#'.repeat(level)} ${heading}\n\n` : '';
       }
 
       const inner = Array.from(node.childNodes).map(renderNode).join('');
+      if (tag === 'p') {
+        const trimmed = inner.trim();
+        return trimmed ? `\n\n${trimmed}\n\n` : '';
+      }
       const blockTags = new Set([
-        'p',
         'div',
         'section',
         'article',
-        'blockquote',
         'li',
         'tr',
-        'table',
         'header',
         'footer',
       ]);
@@ -942,14 +983,14 @@ function sleep(ms) {
  * Waits until extracted text is non-empty and its length is unchanged
  * across two consecutive 400ms ticks (with abort support).
  */
-async function waitForNonEmptyStability(getTextLength, isAborted, tickMs = 400) {
+async function waitForNonEmptyStability(getTextLength, isAborted, tickMs = 150, requiredTicks = 1) {
   let prevLen = 0;
   let stableTicks = 0;
   while (!isAborted()) {
     const len = await getTextLength();
     if (len > 0 && len === prevLen) {
       stableTicks += 1;
-      if (stableTicks >= 2) {
+      if (stableTicks >= requiredTicks) {
         return true;
       }
     } else {
@@ -962,23 +1003,29 @@ async function waitForNonEmptyStability(getTextLength, isAborted, tickMs = 400) 
 }
 
 /**
+ * Lightweight text length probe inside [role="main"] (avoids expensive full DOM clone + getComputedStyle).
+ */
+async function getFastAnswerTextLength(page) {
+  return page.evaluate(() => {
+    const main = document.querySelector('[role="main"]') || document.body;
+    if (!main) return 0;
+    return (main.innerText || '').trim().length;
+  }).catch(() => 0);
+}
+
+/**
  * Locale-agnostic, multi-turn safe stream completion waiter.
  * Races:
- *  1) feedbackCount > prevFeedbackCount + non-empty DOM stability (2x 400ms)
- *  2) best-effort /async/folwr response + non-empty DOM stability (2x 400ms)
+ *  1) feedbackCount > prevFeedbackCount + fast non-empty DOM stability
+ *  2) best-effort /async/folwr response + fast non-empty DOM stability
  *  3) hard timeout (60s)
  * Always cleans up listeners in finally.
  */
 async function waitForAnswerCompletion(page, prevFeedbackCount, options = {}) {
   const timeoutMs = options.timeoutMs || QUERY_TIMEOUT_MS;
-  const tickMs = options.tickMs || 400;
+  const tickMs = options.tickMs || 150;
   const getFeedbackCountFn = options.getFeedbackCountFn || (() => getFeedbackClusterCount(page));
-  const getTextLengthFn =
-    options.getTextLengthFn ||
-    (async () => {
-      const extracted = await extractLatestAnswerFromPage(page).catch(() => ({ text: '' }));
-      return extracted && extracted.text ? extracted.text.length : 0;
-    });
+  const getTextLengthFn = options.getTextLengthFn || (() => getFastAnswerTextLength(page));
   const detectBlockFn = options.detectBlockFn || (() => detectBlock(page));
 
   let aborted = false;
@@ -1017,19 +1064,23 @@ async function waitForAnswerCompletion(page, prevFeedbackCount, options = {}) {
   });
 
   const feedbackBranch = (async () => {
+    let pollCount = 0;
     while (!aborted) {
-      const block = await detectBlockFn();
-      if (block) {
-        const err = new Error(block.error);
-        err.block = block;
-        throw err;
+      if (pollCount % 3 === 0) {
+        const block = await detectBlockFn();
+        if (block) {
+          const err = new Error(block.error);
+          err.block = block;
+          throw err;
+        }
       }
+      pollCount += 1;
       const count = await getFeedbackCountFn();
       if (count > prevFeedbackCount) {
-        const ok = await waitForNonEmptyStability(getTextLengthFn, () => aborted, tickMs);
+        const ok = await waitForNonEmptyStability(getTextLengthFn, () => aborted, tickMs, 1);
         if (ok) return 'feedback';
       }
-      await sleep(250);
+      await sleep(100);
     }
     return 'aborted';
   })();
@@ -1043,7 +1094,7 @@ async function waitForAnswerCompletion(page, prevFeedbackCount, options = {}) {
       err.block = block;
       throw err;
     }
-    const ok = await waitForNonEmptyStability(getTextLengthFn, () => aborted, tickMs);
+    const ok = await waitForNonEmptyStability(getTextLengthFn, () => aborted, tickMs, 2);
     if (ok) return 'folwr';
     return 'aborted';
   })();
@@ -1301,7 +1352,7 @@ function createDaemonServer(options) {
         return sendJson(res, 400, { error: 'invalid_json' });
       }
       if (typeof onRegisterClient === 'function') {
-        await onRegisterClient(parsed.clientPid, parsed.clientPpid);
+        onRegisterClient(parsed.clientPid, parsed.clientPpid).catch(() => {});
       }
       return sendJson(res, 200, { ok: true });
     }
@@ -1426,6 +1477,7 @@ async function startDaemon() {
 
   // Owner terminal tracking: stop daemon automatically when all owning terminals close
   const watchedOwnerPids = new Set();
+  const registeredClientPids = new Set();
   let hasRegisteredOwner = false;
   let pendingOwnerRegistrations = 0;
   let ownerWatchInterval = null;
@@ -1435,6 +1487,8 @@ async function startDaemon() {
     const cPid = parseInt(clientPid, 10);
     const cPpid = parseInt(clientPpid, 10);
     if (!Number.isInteger(cPid) || cPid <= 0) return;
+    if (registeredClientPids.has(cPid)) return;
+    registeredClientPids.add(cPid);
 
     pendingOwnerRegistrations += 1;
     try {

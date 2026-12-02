@@ -21,6 +21,7 @@ const http = require('http');
 const readline = require('readline');
 const { spawn, execFileSync } = require('child_process');
 const { createAsciiLoader } = require('./ascii-loader');
+const { formatAnswerOutput } = require('./format-output');
 
 const ROOT_DIR = __dirname;
 const DEFAULT_PORT = 3847;
@@ -289,6 +290,7 @@ async function ensureDaemonRunning(options = {}) {
   const mode = options.mode || 'offscreen';
   const timeoutMs = options.timeoutMs || STARTUP_TIMEOUT_MS;
   const onStarting = typeof options.onStarting === 'function' ? options.onStarting : null;
+  const shouldRegister = options.registerClient !== false;
   const paths = getPaths(rootDir);
   const pidInfo = readJsonSafe(paths.pidPath);
   const port = options.port || getPort(pidInfo);
@@ -296,7 +298,9 @@ async function ensureDaemonRunning(options = {}) {
   // Fast path: already ready
   const existingHealth = await fetchHealth(port, 1500);
   if (existingHealth && existingHealth.ready === true) {
-    await registerClientWithDaemon(port, paths.tokenPath);
+    if (shouldRegister) {
+      await registerClientWithDaemon(port, paths.tokenPath);
+    }
     return { health: existingHealth, startedByUs: false };
   }
 
@@ -314,13 +318,17 @@ async function ensureDaemonRunning(options = {}) {
       // Re-check health after acquiring lock
       const recheck = await fetchHealth(port, 1500);
       if (recheck && recheck.ready === true) {
-        await registerClientWithDaemon(port, paths.tokenPath);
+        if (shouldRegister) {
+          await registerClientWithDaemon(port, paths.tokenPath);
+        }
         return { health: recheck, startedByUs: false };
       }
       notifyStarting();
       if (recheck && recheck.ready === false) {
         const readyHealth = await waitForDaemonReady(port, timeoutMs, recheck.pid);
-        await registerClientWithDaemon(port, paths.tokenPath);
+        if (shouldRegister) {
+          await registerClientWithDaemon(port, paths.tokenPath);
+        }
         return { health: readyHealth, startedByUs: false };
       }
 
@@ -334,7 +342,9 @@ async function ensureDaemonRunning(options = {}) {
     // Another CLI holds the live startup lock — do NOT spawn a second daemon
     notifyStarting();
     const readyHealth = await waitForDaemonReady(port, timeoutMs);
-    await registerClientWithDaemon(port, paths.tokenPath);
+    if (shouldRegister) {
+      await registerClientWithDaemon(port, paths.tokenPath);
+    }
     return { health: readyHealth, startedByUs: false };
   }
 }
@@ -478,40 +488,24 @@ function startLoader({ banner = 'daemon', theme = 'fire', label = 'Loading...', 
 function formatErrorHint(statusCode, json, fallbackText) {
   const code = json && json.error;
   if (code === 'captcha') {
-    return `Google presented a CAPTCHA challenge. ${json.hint || 'Run: oracle login'}`;
+    return `Google presented a CAPTCHA challenge. ${json.hint || 'Run: Oracle login'}`;
   }
   if (code === 'consent') {
-    return `Google requires consent confirmation. ${json.hint || 'Run: oracle login'}`;
+    return `Google requires consent confirmation. ${json.hint || 'Run: Oracle login'}`;
   }
   if (code === 'auth_required') {
-    return `Google sign-in is required for AI Mode. ${json.hint || 'Run: oracle login'}`;
+    return `Google sign-in is required for AI Mode. ${json.hint || 'Run: Oracle login'}`;
   }
   if (code === 'ai_mode_unavailable') {
-    return `Google AI Mode is unavailable in this mode. ${json.hint || 'Run: oracle stop && oracle start --offscreen'}`;
+    return `Google AI Mode is unavailable in this mode. ${json.hint || 'Run: Oracle stop && Oracle start --offscreen'}`;
   }
   if (code === 'unauthorized') {
-    return 'Daemon rejected auth token (unauthorized). Try running: oracle stop';
+    return 'Daemon rejected auth token (unauthorized). Try running: Oracle stop';
   }
   if (json && json.message) {
     return `Error (${code || statusCode}): ${json.message}`;
   }
   return `Daemon returned HTTP ${statusCode}: ${fallbackText || code || 'unknown error'}`;
-}
-
-function formatAnswerOutput(result) {
-  const lines = [];
-  if (result && result.text) {
-    lines.push(result.text.trimEnd());
-  }
-  if (result && Array.isArray(result.sources) && result.sources.length > 0) {
-    lines.push('');
-    lines.push('Sources:');
-    result.sources.forEach((src, i) => {
-      const title = src && src.title ? src.title : src.url;
-      lines.push(`${i + 1}. ${title} — ${src.url}`);
-    });
-  }
-  return lines.join('\n') + '\n';
 }
 
 async function askQuestion(query, { followup = false, rootDir = ROOT_DIR, _retriedOffscreen = false } = {}) {
@@ -521,6 +515,7 @@ async function askQuestion(query, { followup = false, rootDir = ROOT_DIR, _retri
   try {
     const ensured = await ensureDaemonRunning({
       rootDir,
+      registerClient: false,
       onStarting() {
         daemonLoader = startLoader({
           banner: 'daemon',
@@ -543,11 +538,11 @@ async function askQuestion(query, { followup = false, rootDir = ROOT_DIR, _retri
   const token = readTokenSafe(paths.tokenPath);
 
   if (!token) {
-    throw new Error('Daemon token file is missing. Try running: oracle stop');
+    throw new Error('Daemon token file is missing. Try running: Oracle stop');
   }
 
   const queryLoader = startLoader({
-    banner: 'oracle',
+    banner: null,
     theme: 'cyber',
     label: followup ? 'Querying Oracle (follow-up)...' : 'Querying Oracle...',
     expectedMs: 6500,
@@ -663,7 +658,7 @@ async function runRepl() {
     input: process.stdin,
     output: process.stderr,
     terminal: true,
-    prompt: 'oracle> ',
+    prompt: 'Oracle> ',
   });
 
   rl.on('SIGINT', () => {
@@ -716,14 +711,14 @@ function printUsage() {
   process.stderr.write(
     [
       'Usage:',
-      '  oracle setup [--force]     Download and install dedicated Google Chrome into ./browser/',
-      '  oracle "your question"     Ask Google AI Mode a question (one-shot)',
-      '  oracle -- <literal words>  Ask a literal query (even if it matches a command name)',
-      '  oracle                     Start interactive REPL (or read one-shot query from piped stdin)',
-      '  oracle login               Open visible browser to sign in / clear consent or CAPTCHA',
-      '  oracle start [--offscreen] Start background daemon',
-      '  oracle stop                Stop background daemon',
-      '  oracle status              Show daemon status',
+      '  Oracle setup [--force]     Download and install dedicated Google Chrome into ./browser/',
+      '  Oracle "your question"     Ask Google AI Mode a question (one-shot)',
+      '  Oracle -- <literal words>  Ask a literal query (even if it matches a command name)',
+      '  Oracle                     Start interactive REPL (or read one-shot query from piped stdin)',
+      '  Oracle login               Open visible browser to sign in / clear consent or CAPTCHA',
+      '  Oracle start [--offscreen] Start background daemon',
+      '  Oracle stop                Stop background daemon',
+      '  Oracle status              Show daemon status',
       '',
     ].join('\n')
   );
@@ -799,7 +794,7 @@ async function main(argv = process.argv.slice(2)) {
   if (cmd === 'start') {
     if (rest.includes('--headed')) {
       process.stderr.write(
-        'Error: --headed is not supported with "start". Use "oracle login" instead.\n'
+        'Error: --headed is not supported with "start". Use "Oracle login" instead.\n'
       );
       process.exit(1);
     }
@@ -812,7 +807,7 @@ async function main(argv = process.argv.slice(2)) {
       }
       process.stderr.write(
         `Oracle daemon is already running in ${current.health.mode} mode. ` +
-          `Run "oracle stop" first to switch to ${requestedMode} mode.\n`
+          `Run "Oracle stop" first to switch to ${requestedMode} mode.\n`
       );
       process.exit(1);
     }

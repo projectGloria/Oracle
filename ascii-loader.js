@@ -216,9 +216,12 @@ function createAsciiLoader(options = {}) {
   const isTTY = Boolean(stream && stream.isTTY);
   const noColor = options.noColor !== undefined ? Boolean(options.noColor) : isColorDisabled(stream);
   const theme = THEMES[options.theme] || THEMES.fire;
-  const bannerLines = Array.isArray(options.banner)
-    ? options.banner
-    : BANNERS[options.banner] || BANNERS.daemon;
+  const bannerLines =
+    options.banner === null || options.banner === false
+      ? []
+      : Array.isArray(options.banner)
+      ? options.banner
+      : BANNERS[options.banner] || BANNERS.daemon;
   const barWidth = options.barWidth || 24;
   const expectedMs = options.expectedMs || 4000;
   const clearOnFinish = options.clearOnFinish !== undefined ? Boolean(options.clearOnFinish) : true;
@@ -247,6 +250,7 @@ function createAsciiLoader(options = {}) {
   }
 
   function canFitBanner() {
+    if (bannerLines.length === 0) return false;
     const cols = stream.columns || 80;
     const maxLen = bannerLines.reduce((m, l) => Math.max(m, Array.from(l).length), 0);
     return cols >= maxLen + 2;
